@@ -90,6 +90,9 @@ describe('Dish Cost & Quotation Calculation Fixes', () => {
       const orderId = '44444444-4444-4444-8444-444444444444';
       const futureDate = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
+      // 0. getSetting('order_config') for threshold check
+      db.query.mockResolvedValueOnce({ rows: [] });
+
       // 1. createOrder INSERT orders
       db.query.mockResolvedValueOnce({
         rows: [{

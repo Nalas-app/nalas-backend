@@ -41,6 +41,7 @@ const updateInvoiceStatusSchema = Joi.object({
 const querySchema = Joi.object({
   order_id: Joi.string().uuid(),
   payment_status: Joi.string().valid('pending', 'partial', 'paid', 'overdue'),
+  status: Joi.string().valid('pending', 'partial', 'paid', 'overdue'),
   from_date: Joi.date(),
   to_date: Joi.date(),
   page: Joi.number().min(1).default(1),

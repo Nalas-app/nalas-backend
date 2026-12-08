@@ -21,6 +21,12 @@ router.get(
   orderController.list
 );
 
+// Get active booking deadline / threshold rules (applicable to both mobile app and website)
+router.get(
+  '/booking-rules',
+  orderController.getBookingRules
+);
+
 // Get customer's own orders
 router.get(
   '/my-orders',

@@ -48,6 +48,30 @@ router.post(
   billingController.createInvoice
 );
 
+// Get invoice / full E-Bill by Order ID
+router.get(
+  '/invoices/order/:orderId',
+  authenticate,
+  billingController.getInvoiceByOrder
+);
+
+// Download or view E-Bill (PDF by default, or ?format=html|json)
+router.get(
+  '/invoices/:id/ebill',
+  authenticate,
+  billingController.getInvoiceEBill
+);
+
+// Direct PDF download alias for invoice E-Bill
+router.get(
+  '/invoices/:id/pdf',
+  authenticate,
+  (req, res, next) => {
+    req.forcedFormat = 'pdf';
+    return billingController.getInvoiceEBill(req, res, next);
+  }
+);
+
 // Get invoice by ID
 router.get(
   '/invoices/:id',

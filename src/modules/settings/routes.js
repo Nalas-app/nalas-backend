@@ -13,6 +13,16 @@ router.get(
   settingsController.getAllSettings
 );
 
+// Get order_config (accessible to any authenticated customer or admin so mobile & web apps know threshold date)
+router.get(
+  '/order_config',
+  authenticate,
+  (req, res, next) => {
+    req.params.key = 'order_config';
+    return settingsController.getSetting(req, res, next);
+  }
+);
+
 // Get a specific setting by key (admin only)
 router.get(
   '/:key',

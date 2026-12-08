@@ -4,9 +4,14 @@ const orderRepository = require('./repository');
 const billingService = require('../billing/service');
 const stockService = require('../stock/service');
 const menuRepository = require('../menu/repository');
+const settingsRepository = require('../settings/repository');
 const mlCostingRepository = require('../ml-costing/repository');
 const logger = require('../../shared/utils/logger');
 const mlClient = require('../../shared/utils/mlClient');
+const {
+  buildBookingRules,
+  assertEventDateMeetsThreshold
+} = require('../../shared/utils/orderThreshold');
 const {
   MAX_SANE_UNIT_COST,
   toFiniteNumber,
@@ -17,6 +22,21 @@ const {
 } = require('../../shared/utils/dishCost');
 
 class OrderService {
+  async _loadOrderThresholdConfig() {
+    try {
+      const row = await settingsRepository.getSetting('order_config');
+      return row?.value || {};
+    } catch (err) {
+      logger.warn(`Failed to load order_config from app_settings, using default threshold: ${err.message}`);
+      return {};
+    }
+  }
+
+  async getBookingRules() {
+    const rawConfig = await this._loadOrderThresholdConfig();
+    return buildBookingRules(rawConfig);
+  }
+
   async _resolveItemCreationUnitPrice(menuItem, rawItemPrice) {
     let recipe = [];
     try {
@@ -35,6 +55,10 @@ class OrderService {
   }
 
   async createOrder(customerId, orderData) {
+    // Enforce admin-configured threshold ordering date (applies to both mobile app and web portal)
+    const orderConfig = await this._loadOrderThresholdConfig();
+    assertEventDateMeetsThreshold(orderData.event_date, orderConfig);
+
     // Validate order items exist and retrieve menu items
     const order = await orderRepository.createOrder(customerId, {
       event_date: orderData.event_date,
@@ -461,7 +485,9 @@ class OrderService {
           total_amount: inv.total_amount,
           paid_amount: inv.paid_amount || 0,
           payment_status: inv.payment_status,
-          due_date: inv.due_date
+          due_date: inv.due_date,
+          ebill_url: `/api/v1/billing/invoices/${inv.id}/ebill`,
+          pdf_url: inv.pdf_url || `/api/v1/billing/invoices/${inv.id}/pdf`
         };
       }
       const quot = await billingRepository.findQuotationByOrderId(orderId);
@@ -541,6 +567,11 @@ class OrderService {
     // Can only update draft orders
     if (order.status !== 'draft') {
       throw AppError.badRequest('Can only update draft orders');
+    }
+
+    if (updateData.event_date) {
+      const orderConfig = await this._loadOrderThresholdConfig();
+      assertEventDateMeetsThreshold(updateData.event_date, orderConfig);
     }
 
     let updatedOrder = await orderRepository.updateOrder(orderId, updateData);
