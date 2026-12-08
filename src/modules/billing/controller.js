@@ -67,7 +67,7 @@ class BillingController {
 
   async getInvoice(req, res, next) {
     try {
-      const result = await billingService.getInvoiceById(req.params.id);
+      const result = await billingService.getInvoiceById(req.params.id, req.user);
 
       res.json({
         success: true,
@@ -79,17 +79,58 @@ class BillingController {
     }
   }
 
+  async getInvoiceByOrder(req, res, next) {
+    try {
+      const result = await billingService.getInvoiceByOrderId(req.params.orderId, req.user);
+
+      res.json({
+        success: true,
+        message: 'Invoice retrieved successfully',
+        data: result
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async getInvoiceEBill(req, res, next) {
+    try {
+      const requestedFormat = req.forcedFormat || req.query.format || 'pdf';
+      const isDownload = req.query.download === 'true' || req.query.download === '1';
+
+      const doc = await billingService.generateInvoiceEBill(req.params.id, {
+        format: requestedFormat,
+        user: req.user
+      });
+
+      if (doc.format === 'json') {
+        return res.json({
+          success: true,
+          message: 'E-Bill retrieved successfully',
+          data: doc.data
+        });
+      }
+
+      const disposition = isDownload ? 'attachment' : 'inline';
+      res.setHeader('Content-Type', doc.contentType);
+      res.setHeader('Content-Disposition', `${disposition}; filename="${doc.filename}"`);
+      return res.send(doc.body);
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async listInvoices(req, res, next) {
     try {
-      const { order_id, payment_status, from_date, to_date, page = 1, limit = 10 } = req.query;
+      const { order_id, payment_status, status, from_date, to_date, page = 1, limit = 10 } = req.query;
 
       const filters = {};
       if (order_id) filters.order_id = order_id;
-      if (payment_status) filters.payment_status = payment_status;
+      if (payment_status || status) filters.payment_status = payment_status || status;
       if (from_date) filters.from_date = from_date;
       if (to_date) filters.to_date = to_date;
 
-      const result = await billingService.getAllInvoices(filters, page, limit);
+      const result = await billingService.getAllInvoices(filters, page, limit, req.user);
 
       res.json({
         success: true,

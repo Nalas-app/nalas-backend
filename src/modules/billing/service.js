@@ -5,6 +5,7 @@ const menuRepository = require('../menu/repository');
 const stockRepository = require('../stock/repository');
 const settingsRepository = require('../settings/repository');
 const qrService = require('./qr.service');
+const ebillService = require('./ebill.service');
 const logger = require('../../shared/utils/logger');
 const {
   toFiniteNumber,
@@ -315,54 +316,292 @@ class BillingService {
       total_amount: invoice.total_amount,
       paid_amount: invoice.paid_amount || 0,
       payment_status: invoice.payment_status,
+      ebill_url: `/api/v1/billing/invoices/${invoice.id}/ebill`,
+      pdf_url: invoice.pdf_url || `/api/v1/billing/invoices/${invoice.id}/pdf`,
       created_at: invoice.created_at
     };
   }
 
-  async getInvoiceById(invoiceId) {
-    const invoice = await billingRepository.findInvoiceById(invoiceId);
+  _assertCustomerOwnsOrder(order, user) {
+    if (user && user.role === 'customer' && order && order.customer_id && order.customer_id !== user.id) {
+      throw AppError.forbidden('You do not have permission to access this invoice');
+    }
+  }
+
+  async _loadBusinessInfo() {
+    const defaults = {
+      business_name: "Nalas' Inn Ruchee Catering",
+      gstin: '',
+      upi_id: '',
+      upi_payee_name: 'Nalas Catering',
+      address: 'Opp Shanti Social Service, Singanallur, Coimbatore - 641005',
+      phone: '08111097079',
+      email: ''
+    };
+    try {
+      const row = await settingsRepository.getSetting('business_info');
+      return { ...defaults, ...(row?.value || {}) };
+    } catch (err) {
+      logger.warn(`Failed to load business_info from app_settings: ${err.message}`);
+      return defaults;
+    }
+  }
+
+  async _buildInvoiceEBillResponse(invoice, user = null) {
+    let order = null;
+    try {
+      order = await orderRepository.findOrderById(invoice.order_id);
+    } catch (err) {
+      logger.warn(`Failed to fetch order ${invoice.order_id} for E-Bill: ${err.message}`);
+    }
+
+    this._assertCustomerOwnsOrder(order, user);
+
+    let items = [];
+    try {
+      const rawItems = await orderRepository.getOrderItems(invoice.order_id);
+      items = (rawItems || []).map(it => {
+        const qty = toFiniteNumber(it.quantity, 0);
+        const unitPrice = roundCurrency(toFiniteNumber(it.unit_price, 0));
+        const totalPrice = roundCurrency(
+          it.total_price !== undefined && it.total_price !== null
+            ? toFiniteNumber(it.total_price, qty * unitPrice)
+            : qty * unitPrice
+        );
+        return {
+          id: it.id,
+          menu_item_id: it.menu_item_id,
+          name: it.name || 'Menu Item',
+          category_name: it.category_name || null,
+          base_unit: it.base_unit || 'portion',
+          quantity: qty,
+          unit_price: unitPrice,
+          total_price: totalPrice
+        };
+      });
+    } catch (err) {
+      logger.warn(`Failed to load order items for invoice ${invoice.id}: ${err.message}`);
+    }
+
+    let customer = null;
+    if (order?.customer_id && typeof billingRepository.findCustomerSummaryById === 'function') {
+      try {
+        const c = await billingRepository.findCustomerSummaryById(order.customer_id);
+        if (c) {
+          customer = {
+            id: c.id,
+            full_name: c.full_name || 'Valued Customer',
+            email: c.email || null,
+            phone: c.phone || null,
+            address: c.address || order.venue_address || null
+          };
+        }
+      } catch (err) {
+        logger.warn(`Failed to load customer summary for invoice ${invoice.id}: ${err.message}`);
+      }
+    }
+
+    let quotation = null;
+    let breakdown = null;
+    try {
+      quotation = await billingRepository.findQuotationByOrderId(invoice.order_id);
+      if (quotation) {
+        breakdown = await this._buildQuotationBreakdown(quotation);
+      }
+    } catch (err) {
+      logger.warn(`Failed to load quotation breakdown for invoice ${invoice.id}: ${err.message}`);
+    }
+
+    const paymentsRaw = await billingRepository.getPayments(invoice.id);
+    const payments = (paymentsRaw || []).map(p => ({
+      id: p.id,
+      amount: roundCurrency(toFiniteNumber(p.amount, 0)),
+      method: p.payment_method,
+      payment_method: p.payment_method,
+      transaction_id: p.transaction_id || null,
+      date: p.payment_date,
+      payment_date: p.payment_date
+    }));
+
+    const totalAmount = roundCurrency(toFiniteNumber(invoice.total_amount, 0));
+    const paidAmount = roundCurrency(toFiniteNumber(invoice.paid_amount, 0));
+    const pendingAmount = roundCurrency(Math.max(0, totalAmount - paidAmount));
+
+    const totalTaxAmount = breakdown ? roundCurrency(toFiniteNumber(breakdown.tax_amount, 0)) : 0;
+    const gstPct = breakdown && breakdown.gst_applied ? toFiniteNumber(breakdown.gst_percentage, 18) : 0;
+    const halfGstPct = roundCurrency(gstPct / 2);
+    const cgstAmount = totalTaxAmount > 0 ? roundCurrency(totalTaxAmount / 2) : 0;
+    const sgstAmount = totalTaxAmount > 0 ? roundCurrency(totalTaxAmount - cgstAmount) : 0;
+
+    const taxSummary = {
+      gst_applied: Boolean(breakdown?.gst_applied && totalTaxAmount > 0),
+      gst_percentage: gstPct,
+      cgst_percentage: totalTaxAmount > 0 ? halfGstPct : 0,
+      cgst_amount: cgstAmount,
+      sgst_percentage: totalTaxAmount > 0 ? halfGstPct : 0,
+      sgst_amount: sgstAmount,
+      total_tax_amount: totalTaxAmount
+    };
+
+    const business = await this._loadBusinessInfo();
+    let qrDataUrl = null;
+    if (pendingAmount > 0 && business.upi_id) {
+      try {
+        const qrBase64 = await qrService.generateUPIQR({
+          upiId: business.upi_id,
+          payeeName: business.upi_payee_name || business.business_name || 'Nalas Catering',
+          amount: pendingAmount,
+          note: invoice.invoice_number
+        });
+        qrDataUrl = `data:image/png;base64,${qrBase64}`;
+      } catch (qrErr) {
+        logger.warn(`Failed to generate UPI QR for E-Bill ${invoice.id}: ${qrErr.message}`);
+      }
+    }
+
+    const ebillUrl = `/api/v1/billing/invoices/${invoice.id}/ebill`;
+    const pdfUrl = invoice.pdf_url || `/api/v1/billing/invoices/${invoice.id}/pdf`;
+
+    const event = order
+      ? {
+          order_id: order.id,
+          event_type: order.event_type,
+          event_date: order.event_date,
+          event_time: order.event_time,
+          guest_count: order.guest_count,
+          venue_address: order.venue_address,
+          order_status: order.status
+        }
+      : null;
+
+    const ebillPayload = {
+      id: invoice.id,
+      order_id: invoice.order_id,
+      invoice_number: invoice.invoice_number,
+      quotation_number: quotation?.quotation_number || null,
+      invoice_date: invoice.invoice_date,
+      due_date: invoice.due_date,
+      total_amount: totalAmount,
+      paid_amount: paidAmount,
+      pending_amount: pendingAmount,
+      payment_status: invoice.payment_status,
+      ebill_url: ebillUrl,
+      pdf_url: pdfUrl,
+      business,
+      customer,
+      event,
+      items,
+      breakdown,
+      tax_summary: taxSummary,
+      payments,
+      upi_id: business.upi_id || null,
+      qr_data_url: qrDataUrl,
+      created_at: invoice.created_at
+    };
+
+    return {
+      ...ebillPayload,
+      ebill: ebillPayload
+    };
+  }
+
+  async getInvoiceById(invoiceId, user = null) {
+    const invoice = await this._resolveInvoiceOrFromQuotationId(invoiceId);
 
     if (!invoice) {
       throw AppError.notFound('Invoice');
     }
 
-    const payments = await billingRepository.getPayments(invoiceId);
+    return this._buildInvoiceEBillResponse(invoice, user);
+  }
 
+  async getInvoiceByOrderId(orderId, user = null) {
+    const invoice = await billingRepository.findInvoiceByOrderId(orderId);
+
+    if (!invoice) {
+      throw AppError.notFound('Invoice');
+    }
+
+    return this._buildInvoiceEBillResponse(invoice, user);
+  }
+
+  async generateInvoiceEBill(invoiceId, { format = 'pdf', user = null } = {}) {
+    let invoice = await this._resolveInvoiceOrFromQuotationId(invoiceId);
+    if (!invoice) {
+      // Also allow passing order_id directly for convenience
+      invoice = await billingRepository.findInvoiceByOrderId(invoiceId);
+    }
+
+    if (!invoice) {
+      throw AppError.notFound('Invoice');
+    }
+
+    const ebillData = await this._buildInvoiceEBillResponse(invoice, user);
+    const normalizedFormat = String(format || 'pdf').toLowerCase();
+
+    if (normalizedFormat === 'json') {
+      return {
+        format: 'json',
+        contentType: 'application/json',
+        filename: `${ebillData.invoice_number}.json`,
+        data: ebillData
+      };
+    }
+
+    if (normalizedFormat === 'html') {
+      const html = ebillService.generateEBillHTML(ebillData);
+      return {
+        format: 'html',
+        contentType: 'text/html; charset=utf-8',
+        filename: `${ebillData.invoice_number}.html`,
+        body: html
+      };
+    }
+
+    const pdfBuffer = ebillService.generateEBillPDF(ebillData);
     return {
-      id: invoice.id,
-      order_id: invoice.order_id,
-      invoice_number: invoice.invoice_number,
-      invoice_date: invoice.invoice_date,
-      due_date: invoice.due_date,
-      total_amount: invoice.total_amount,
-      paid_amount: invoice.paid_amount || 0,
-      payment_status: invoice.payment_status,
-      pending_amount: Math.max(0, invoice.total_amount - (invoice.paid_amount || 0)),
-      pdf_url: invoice.pdf_url,
-      payments: payments.map(p => ({
-        id: p.id,
-        amount: p.amount,
-        method: p.payment_method,
-        date: p.payment_date
-      })),
-      created_at: invoice.created_at
+      format: 'pdf',
+      contentType: 'application/pdf',
+      filename: `EBILL-${ebillData.invoice_number}.pdf`,
+      body: pdfBuffer
     };
   }
 
-  async getAllInvoices(filters, page = 1, limit = 10) {
+  async getAllInvoices(filters = {}, page = 1, limit = 10, user = null) {
     const offset = (page - 1) * limit;
-    const invoices = await billingRepository.findAllInvoices(filters, limit, offset);
+    const scopedFilters = { ...filters };
+    if (user && user.role === 'customer') {
+      scopedFilters.customer_id = user.id;
+    }
 
-    return invoices.map(inv => ({
-      id: inv.id,
-      invoice_number: inv.invoice_number,
-      order_id: inv.order_id,
-      invoice_date: inv.invoice_date,
-      total_amount: inv.total_amount,
-      paid_amount: inv.paid_amount || 0,
-      payment_status: inv.payment_status,
-      pending_amount: Math.max(0, inv.total_amount - (inv.paid_amount || 0))
-    }));
+    const invoices = await billingRepository.findAllInvoices(scopedFilters, limit, offset);
+
+    return invoices.map(inv => {
+      const totalAmount = toFiniteNumber(inv.total_amount, 0);
+      const paidAmount = toFiniteNumber(inv.paid_amount, 0);
+      return {
+        id: inv.id,
+        invoice_number: inv.invoice_number,
+        order_id: inv.order_id,
+        invoice_date: inv.invoice_date,
+        due_date: inv.due_date,
+        total_amount: inv.total_amount,
+        paid_amount: inv.paid_amount || 0,
+        payment_status: inv.payment_status,
+        status: inv.payment_status,
+        pending_amount: roundCurrency(Math.max(0, totalAmount - paidAmount)),
+        customer_id: inv.customer_id || null,
+        customer_name: inv.customer_name || null,
+        customer_email: inv.customer_email || null,
+        customer_phone: inv.customer_phone || null,
+        event_type: inv.event_type || null,
+        event_date: inv.event_date || null,
+        guest_count: inv.guest_count || null,
+        ebill_url: `/api/v1/billing/invoices/${inv.id}/ebill`,
+        pdf_url: inv.pdf_url || `/api/v1/billing/invoices/${inv.id}/pdf`,
+        created_at: inv.created_at || inv.invoice_date
+      };
+    });
   }
 
   // ===== PAYMENTS =====

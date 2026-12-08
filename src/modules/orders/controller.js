@@ -1,6 +1,20 @@
 const orderService = require('./service');
 
 class OrderController {
+  async getBookingRules(req, res, next) {
+    try {
+      const result = await orderService.getBookingRules();
+
+      res.json({
+        success: true,
+        message: 'Booking rules retrieved successfully',
+        data: result
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async create(req, res, next) {
     try {
       const result = await orderService.createOrder(req.user.id, req.body);

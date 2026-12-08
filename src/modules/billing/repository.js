@@ -108,34 +108,68 @@ class BillingRepository {
   }
 
   async findAllInvoices(filters = {}, limit = 10, offset = 0) {
-    let query = 'SELECT * FROM invoices WHERE 1=1';
+    let query = `
+      SELECT
+        i.*,
+        o.customer_id,
+        o.event_date,
+        o.event_time,
+        o.event_type,
+        o.guest_count,
+        o.venue_address,
+        o.status as order_status,
+        u.email as customer_email,
+        u.phone as customer_phone,
+        up.full_name as customer_name
+      FROM invoices i
+      LEFT JOIN orders o ON i.order_id = o.id
+      LEFT JOIN users u ON o.customer_id = u.id
+      LEFT JOIN user_profiles up ON u.id = up.user_id
+      WHERE 1=1
+    `;
     const params = [];
 
+    if (filters.customer_id) {
+      query += ` AND o.customer_id = $${params.length + 1}`;
+      params.push(filters.customer_id);
+    }
+
     if (filters.order_id) {
-      query += ` AND order_id = $${params.length + 1}`;
+      query += ` AND i.order_id = $${params.length + 1}`;
       params.push(filters.order_id);
     }
 
     if (filters.payment_status) {
-      query += ` AND payment_status = $${params.length + 1}`;
+      query += ` AND i.payment_status = $${params.length + 1}`;
       params.push(filters.payment_status);
     }
 
     if (filters.from_date) {
-      query += ` AND invoice_date >= $${params.length + 1}`;
+      query += ` AND i.invoice_date >= $${params.length + 1}`;
       params.push(filters.from_date);
     }
 
     if (filters.to_date) {
-      query += ` AND invoice_date <= $${params.length + 1}`;
+      query += ` AND i.invoice_date <= $${params.length + 1}`;
       params.push(filters.to_date);
     }
 
-    query += ` ORDER BY invoice_date DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+    query += ` ORDER BY i.invoice_date DESC, i.created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
     params.push(limit, offset);
 
     const result = await db.query(query, params);
     return result.rows;
+  }
+
+  async findCustomerSummaryById(customerId) {
+    const query = `
+      SELECT u.id, u.email, u.phone, up.full_name, up.address
+      FROM users u
+      LEFT JOIN user_profiles up ON u.id = up.user_id
+      WHERE u.id = $1
+    `;
+    const result = await db.query(query, [customerId]);
+    return result.rows[0] || null;
   }
 
   async updateInvoiceStatus(id, status, paidAmount = null) {
